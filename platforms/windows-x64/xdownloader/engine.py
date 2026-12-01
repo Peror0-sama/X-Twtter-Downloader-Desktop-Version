@@ -12,7 +12,7 @@ from pathlib import Path
 import requests
 from PIL import Image
 
-from .core import DownloadError, http_error, make_session, network_error, normalize_url, resolve, validate_media_url
+from .core import DownloadError, http_error, make_session, network_error, normalize_url, resolve, validate_media_url, failure_details, exception_error
 from .storage import Store
 from .conversion import convert_mp4_to_gif
 
@@ -263,6 +263,7 @@ class Engine:
         row = self.store.tweet(tweet_id)
         if not row or row["status"] in ("done", "deleting"):
             return
+        phase = '下载计划准备'
         try:
             self.check_stop(tweet_id)
             self.update_state(tweet_id, status="resolving", error="", error_code="", warning="")
@@ -281,8 +282,10 @@ class Engine:
                     return resolve_authenticated(target, mode, proxy, cookies, self.stop_signal(tweet_id))
                 return resolve(target, mode, proxy)
 
+            phase = '推文解析'
             tweet = fetch()
             self.check_stop(tweet_id)
+            phase = '媒体任务保存'
             with self.lock:
                 self.store.save_tweet(tweet)
                 if any(m.kind == "animated_gif" and m.extension == "mp4" and not m.error for m in tweet.media):
@@ -293,6 +296,7 @@ class Engine:
             self.check_stop(tweet_id)
             gif_mode = self.store.batch_mode(row["batch_id"]) or "mp4"
             self.update_state(tweet_id, status="downloading", error="")
+            phase = '媒体下载'
             current = {m.media_id: m for m in tweet.media}
             futures = []
             for media in self.store.media(tweet_id):
@@ -301,7 +305,7 @@ class Engine:
                     continue
                 item = current.get(media["media_id"])
                 if item and item.error:
-                    self.store.update_media(tweet_id, media["media_id"], status="failed", error=item.error)
+                    self.store.update_media(tweet_id, media["media_id"], status="failed", error=failure_details('media_format', item.error, '媒体地址识别'))
                     continue
                 file_mode = (media.get('gif_mode') or 'mp4') if gif_mode == 'individual' else gif_mode
                 futures.append(self.media_pool.submit(self.run_media, tweet_id, media, mode, proxy, file_mode))
@@ -311,13 +315,15 @@ class Engine:
             rows = self.store.media(tweet_id)
             failed = [r for r in rows if r["status"] != "done"]
             if failed:
-                self.update_state(tweet_id, status="failed", error_code="partial", error=f"{len(failed)}/{len(rows)} 个文件未完成：" + failed[0]["error"])
+                reasons = '\n\n'.join(f"文件 {m['seq']}：{m['filename']}\n" + failure_details('media_failed', m['error'], '媒体文件处理') for m in failed)
+                self.update_state(tweet_id, status="failed", error_code="partial", error=failure_details('partial', f"{len(failed)}/{len(rows)} 个文件未完成\n\n" + reasons))
             else:
                 self.update_state(tweet_id, status="done", error="", error_code="")
         except DownloadError as exc:
-            self.update_state(tweet_id, status="queued" if exc.code == "interrupted" else "failed", error=str(exc), error_code=exc.code, warning=exc.warning)
+            self.update_state(tweet_id, status="queued" if exc.code == "interrupted" else "failed", error=failure_details(exc.code, str(exc), exc.stage, exc.evidence), error_code=exc.code, warning=exc.warning)
         except Exception as exc:
-            self.update_state(tweet_id, status="failed", error=f"处理失败（{type(exc).__name__}），请重试", error_code="internal")
+            error = exception_error(exc, phase)
+            self.update_state(tweet_id, status="failed", error=failure_details(error.code, str(error), error.stage, error.evidence), error_code=error.code)
         self.events.put(("refresh", tweet_id))
 
     def clear_history(self, expired_only=False):
@@ -343,12 +349,13 @@ class Engine:
             self.check_stop(tweet_id)
             self._download(tweet_id, media, mode, proxy, gif_mode)
         except DownloadError as exc:
-            self.store.update_media(tweet_id, mid, status="queued" if exc.code == "interrupted" else "failed", error=str(exc), speed=0)
+            self.store.update_media(tweet_id, mid, status="queued" if exc.code == "interrupted" else "failed", error=failure_details(exc.code, str(exc), exc.stage, exc.evidence), speed=0)
         except OSError as exc:
-            message = "磁盘空间不足" if exc.errno == 28 or getattr(exc, "winerror", None) == 112 else "无法写入下载目录，请检查目录权限、磁盘空间或文件占用"
-            self.store.update_media(tweet_id, mid, status="failed", error=message, speed=0)
+            error = exception_error(exc, '文件保存')
+            self.store.update_media(tweet_id, mid, status="failed", error=failure_details(error.code, str(error), error.stage, error.evidence), speed=0)
         except Exception as exc:
-            self.store.update_media(tweet_id, mid, status="failed", error=f"文件处理失败（{type(exc).__name__}）", speed=0)
+            error = exception_error(exc, '媒体文件处理')
+            self.store.update_media(tweet_id, mid, status="failed", error=failure_details(error.code, str(error), error.stage, error.evidence), speed=0)
 
     def _download(self, tweet_id, media, mode, proxy, gif_mode="mp4"):
         mid = media["media_id"]
@@ -357,6 +364,7 @@ class Engine:
         path = self.store.media_path(media)
         part = path.with_name(path.stem + ".source.part")
         converted = path.with_name(path.stem + ".gif.part")
+        phase = '媒体传输'
         try:
             # 转换失败/中断时复用已校验的源文件，不重复下载。
             stored = next(m for m in self.store.media(tweet_id) if m["media_id"] == mid)
@@ -369,11 +377,13 @@ class Engine:
             if not reuse:
                 self._fetch_part(tweet_id, mid, media["url"], part, mode, proxy)
             self.check_stop(tweet_id)
+            phase = '下载文件校验'
             self.set_transfer_progress(tweet_id, mid, _phase='verifying')
             extension, size, digest = verify_file(part)
             self.store.update_media(tweet_id, mid, source_sha256=digest)
             output = part
             if media["kind"] == "animated_gif" and extension == "mp4" and gif_mode == "gif":
+                phase = 'GIF 转换'
                 self.store.update_media(tweet_id, mid, status="converting", speed=0, error="正在转换 GIF")
                 convert_mp4_to_gif(part, converted, self.stop_signal(tweet_id))
                 extension, size, digest = verify_file(converted)
@@ -381,6 +391,7 @@ class Engine:
             if extension != media["ext"]:
                 path = path.with_suffix("." + extension)
             self.check_stop(tweet_id)
+            phase = '成品文件保存'
             if path.exists():
                 raise DownloadError("conflict", "目标文件已存在，为避免覆盖已停止保存")
             # 先记录校验值，崩溃发生在重命名后也可确认文件归属并恢复。
@@ -394,7 +405,10 @@ class Engine:
                 except OSError:
                     pass  # 成品已保存；残留临时源文件不应让成功任务变为失败。
         except requests.RequestException as exc:
-            raise network_error(exc, '媒体下载失败') from None
+            raise network_error(exc, phase) from None
+        except DownloadError as exc:
+            exc.with_context(phase)
+            raise
         finally:
             try:
                 converted.unlink(missing_ok=True)
@@ -435,4 +449,4 @@ class Engine:
                     stream.flush()
                     os.fsync(stream.fileno())
                 if total and downloaded != total:
-                    raise DownloadError("truncated", "文件长度与服务器声明不一致，请重试", True)
+                    raise DownloadError("truncated", f"文件长度与服务器声明不一致：应收 {total} 字节，实收 {downloaded} 字节", True)

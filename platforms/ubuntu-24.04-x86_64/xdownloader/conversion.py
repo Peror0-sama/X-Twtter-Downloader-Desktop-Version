@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
+import re
 import sys
 import threading
 import time
@@ -17,7 +19,7 @@ def ffmpeg_path():
     base = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1] / "third_party"
     path = base / "ffmpeg" / "ffmpeg"
     if not path.is_file():
-        raise DownloadError("converter_missing", "内嵌 GIF 转换组件缺失，请重新解压完整的 1.2 程序")
+        raise DownloadError("converter_missing", "内嵌 FFmpeg 组件缺失，请重新解压完整程序")
     return path
 
 
@@ -30,8 +32,13 @@ def _run(arguments, stop, timeout=600):
 
 
 def _run_once(arguments, stop, timeout):
+    with tempfile.TemporaryFile() as errors:
+        return _run_process(arguments, stop, timeout, errors)
+
+
+def _run_process(arguments, stop, timeout, errors):
     process = subprocess.Popen([str(ffmpeg_path()), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *arguments],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     deadline = time.monotonic() + timeout if timeout else float('inf')
     try:
@@ -44,7 +51,14 @@ def _run_once(arguments, stop, timeout):
             if time.monotonic() > deadline:
                 raise DownloadError("conversion_timeout", "GIF 转换超过 10 分钟，源文件已保留，可重试")
         if process.returncode:
-            raise DownloadError("conversion_failed", "GIF 转换失败，请检查磁盘空间或重试；已保留下载源文件")
+            errors.seek(0, 2)
+            errors.seek(max(0, errors.tell() - 4096))
+            detail = errors.read().decode('utf-8', 'replace').strip()
+            # FFmpeg 仅处理本地文件；仍移除诊断中可能出现的远程地址及参数。
+            detail = re.sub(r'https?://\S+', '[远程地址已省略]', detail)
+            detail = re.sub(r'(?i)(auth_token|ct0|authorization|cookie|token|password)\s*[:=]\s*\S+', r'\1=[已省略]', detail)
+            raise DownloadError("conversion_failed", f"FFmpeg 文件处理失败（退出码 {process.returncode}）").with_context(
+                evidence='FFmpeg：' + (detail or '进程未输出错误文本'))
         return True
     finally:
         if process.poll() is None:

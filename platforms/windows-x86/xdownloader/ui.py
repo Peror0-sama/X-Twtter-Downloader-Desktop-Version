@@ -17,7 +17,7 @@ from PySide2.QtWidgets import (
 
 from .account import AccountStore, set_browser_resolver
 from .browser_resolver import BrowserResolver
-from .core import DownloadError, make_session, parse_input, read_txt, split_concatenated_urls
+from .core import DownloadError, make_session, parse_input, read_txt, split_concatenated_urls, failure_details
 from .engine import Engine
 from .storage import Store
 from . import __version__
@@ -27,17 +27,29 @@ KINDS = {"video": "视频", "animated_gif": "动图", "photo": "图片"}
 FAILURE_LABELS = {
     'deleted': '已删除', 'private': '无访问权限', 'sensitive': '内容限制',
     'suspended': '账号停用', 'no_media': '无可下载媒体', 'not_found': '无法找到',
-    'unavailable': '原因未确认', 'account_parse': '接口等待超时', 'parse': '解析未完成',
+    'unavailable': '接口未提供推文', 'account_parse': '接口等待超时', 'parse': '解析未完成',
     'external_card': '外链卡片 · 警告', 'rules': 'X 规则限制', 'page_load': '页面加载失败',
     'payload_parse': '接口解析失败', 'capture': '接口读取失败', 'api_http': '接口请求失败', 'media_http': '媒体请求失败',
     'login_required': '需要登录', 'login_expired': '登录失效', 'rate_limit': '请求限流',
     'access_denied': '访问被拒绝', 'account_access': '访问被拒绝', 'withheld': '地区限制',
     'network': '网络故障', 'timeout': '网络超时', 'proxy': '代理故障', 'partial': '部分文件失败',
+    'dns': '域名解析失败', 'tls': '安全连接失败', 'disk_full': '磁盘空间不足',
+    'file_permission': '文件访问被拒绝', 'file_busy': '文件被占用', 'filesystem': '文件操作失败',
+    'internal': '程序处理异常',
 }
 
 
 def failure_label(tweet):
     return '失败 · ' + FAILURE_LABELS.get(tweet.get('error_code'), '下载未完成')
+
+
+def tweet_failure_details(tweet):
+    detail = failure_details(tweet.get('error_code', ''), tweet.get('error', ''))
+    # 兼容旧历史：父项过去只保存首个失败文件，其余原因仍在各媒体记录中。
+    for media in tweet.get('media', []):
+        if media['status'] == 'failed' and media['filename'] not in detail:
+            detail += '\n\n文件：' + media['filename'] + '\n' + failure_details('media_failed', media.get('error', ''), '媒体文件处理')
+    return detail
 
 # 显式设置整块背景和文字，避免 Windows 深色主题与应用浅色样式混用。
 LIGHT_SURFACES = """
@@ -305,7 +317,7 @@ class DownloadReport(QDialog):
             table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
             for i, tweet in enumerate(group):
                 done = sum(m['status']=='done' for m in tweet['media'])
-                reason = tweet['error'] if title=='失败' else tweet.get('warning') or '下载完成'
+                reason = tweet_failure_details(tweet) if title=='失败' else tweet.get('warning') or '下载完成'
                 if title=='失败' and tweet.get('warning'):
                     reason += '\n警告：'+tweet['warning']
                 values = [tweet['url'], '@'+tweet['username']+(' · '+tweet['display_name'] if tweet['display_name'] else ''),
@@ -1127,6 +1139,13 @@ class MainWindow(QMainWindow):
         self.completed_label.setText(f"已完成  {len(done)}" + (f' / 警告 {warnings}' if warnings else ''))
         self.populate(self.active, active)
         self.populate(self.completed, done)
+        selected_tree = getattr(self, 'detail_tree', None)
+        if selected_tree is not None and selected_tree.selectedItems():
+            self.show_details(selected_tree)
+        elif self.active.selectedItems():
+            self.show_details(self.active)
+        elif self.completed.selectedItems():
+            self.show_details(self.completed)
 
     def populate(self, tree, tweets):
         selected = {tuple(item.data(0, Qt.ItemDataRole.UserRole)) for item in tree.selectedItems()}
@@ -1165,7 +1184,7 @@ class MainWindow(QMainWindow):
             account_item.setData(2, PROGRESS_ROLE, (value, summary, color))
             key = ("@account", account)
             account_item.setData(0, Qt.ItemDataRole.UserRole, key)
-            detail = label + f"\n共 {len(group)} 条推文，{len(media)} 个媒体，{failed} 条失败\n" + "\n".join(t["url"] + ("\n" + t["error"] if t["error"] else "") for t in group)
+            detail = label + f"\n共 {len(group)} 条推文，{len(media)} 个媒体，{failed} 条失败\n" + "\n\n".join(t["url"] + ("\n" + tweet_failure_details(t) if t['status']=='failed' else "\n" + t['error'] if t['error'] else "") for t in group)
             detail += ''.join('\n警告：'+t['warning'] for t in group if t.get('warning'))
             account_item.setData(0, Qt.ItemDataRole.UserRole + 1, detail)
             for c in range(3):
@@ -1185,7 +1204,8 @@ class MainWindow(QMainWindow):
         parent = QTreeWidgetItem([label, STATUS[tweet["status"]], f"{done}/{len(tweet['media'])} 文件" if tweet["media"] else "—"])
         set_queue_progress(parent, tweet['media'], tweet['status'])
         parent.setData(0, Qt.ItemDataRole.UserRole, (tweet["id"], ""))
-        detail = f"{tweet['url']}\n访问方式：{'已登录账号' if tweet['auth_mode'] == 'account' else '匿名'}\n状态：{STATUS[tweet['status']]}\n{tweet['error']}"
+        error_detail = tweet_failure_details(tweet) if tweet['status'] == 'failed' else tweet['error']
+        detail = f"{tweet['url']}\n访问方式：{'已登录账号' if tweet['auth_mode'] == 'account' else '匿名'}\n状态：{STATUS[tweet['status']]}\n{error_detail}"
         if tweet.get('warning'):
             detail += '\n警告：'+tweet['warning']
             if tweet['status'] == 'done':
@@ -1213,7 +1233,8 @@ class MainWindow(QMainWindow):
             if media['status'] == 'downloading' and media.get('_phase') in ('merging', 'verifying'):
                 child.setText(1, '合并中' if media['_phase']=='merging' else '校验中')
             child.setData(0, Qt.ItemDataRole.UserRole, (tweet["id"], media["media_id"]))
-            media_detail = f"{tweet['url']}\n文件：{media['filename']}\n状态：{STATUS[media['status']]}  {progress}\n{media['error']}"
+            media_error = failure_details('media_failed', media['error'], '媒体文件处理') if media['status']=='failed' else media['error']
+            media_detail = f"{tweet['url']}\n文件：{media['filename']}\n状态：{STATUS[media['status']]}  {progress}\n{media_error}"
             media_detail += "\n保存位置：" + str(self.store.media_path(media))
             if tweet.get('warning'):
                 media_detail += '\n警告：'+tweet['warning']
@@ -1228,8 +1249,11 @@ class MainWindow(QMainWindow):
             child.setSelected((tweet["id"], media["media_id"]) in selected)
 
     def show_details(self, tree):
+        self.detail_tree = tree
         if tree.selectedItems():
-            self.detail.setPlainText("\n\n".join(item.data(0, Qt.ItemDataRole.UserRole + 1) for item in tree.selectedItems()))
+            text = "\n\n".join(item.data(0, Qt.ItemDataRole.UserRole + 1) for item in tree.selectedItems())
+            if text != self.detail.toPlainText():
+                self.detail.setPlainText(text)
 
     def open_selected(self, tree):
         if tree.selectedItems():

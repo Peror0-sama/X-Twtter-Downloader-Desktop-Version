@@ -142,6 +142,11 @@ class BrowserResolver(QObject):
         status_deadline = None
         next_status = 0.0
         page_seen = False
+        target_seen = False
+        payloads = 0
+        htmls = 0
+        statuses = set()
+        navigation = '未收到页面加载完成事件'
 
         def remember(error, priority, grace=False):
             nonlocal last_error, error_priority, status_deadline
@@ -173,6 +178,7 @@ class BrowserResolver(QObject):
                         same_target = False
                     if same_target:
                         page_seen = page_seen or bool(status.get('has_main') or status.get('has_article'))
+                        target_seen = target_seen or bool(status.get('has_target'))
                         text = status.get('error_text') or (status.get('text') if not status.get('has_article', True) else '')
                         reason = page_status_error(text)
                         if reason:
@@ -188,8 +194,16 @@ class BrowserResolver(QObject):
                         raise DownloadError('login_expired', 'X 要求重新登录或验证，请在登录窗口完成后重试')
                     if kind == 'navigation' and not event.get('ok'):
                         remember(DownloadError('page_load', 'X 网页加载失败：' + event.get('error', 'unknown'), True), 6)
+                    if kind == 'navigation':
+                        navigation = '页面加载完成' if event.get('ok') else '页面加载失败'
                 elif kind in ('html', 'payload'):
                     status = event.get('status', 200)
+                    if kind == 'payload':
+                        payloads += 1
+                        if isinstance(status, int):
+                            statuses.add(status)
+                    else:
+                        htmls += 1
                     if status == 429:
                         raise DownloadError('rate_limit', 'X 请求频率限制，请稍后重试', True)
                     if status == 401:
@@ -212,13 +226,14 @@ class BrowserResolver(QObject):
                             continue
                         if exc.code in ('parse', 'payload_parse'):
                             if kind == 'payload':
-                                remember(DownloadError('payload_parse', '接口解析失败：已收到目标接口响应，但未能识别完整的目标推文数据'), 3)
+                                reason = str(exc) if exc.code == 'payload_parse' else '已收到目标接口响应，但响应中未匹配到可解析的目标推文结构'
+                                remember(DownloadError('payload_parse', reason), 3)
                             else:
                                 remember(DownloadError('account_parse', '页面解析未完成：初始 HTML 不含目标媒体，等待期间未取得可解析的目标接口响应'), 1)
                             continue
                         raise
-                    except (TypeError, ValueError, AttributeError, KeyError, RecursionError):
-                        remember(DownloadError('payload_parse', '接口解析失败：X 返回的数据结构异常'), 3)
+                    except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as exc:
+                        remember(DownloadError('payload_parse', 'X 返回的数据结构与解析器不符（' + type(exc).__name__ + '）'), 3)
                         continue
                     return result
                 elif kind == 'capture_error':
@@ -227,6 +242,7 @@ class BrowserResolver(QObject):
                         # 仅接收异常类型，不把可能带凭据的异常消息放进界面。
                         import re
                         detail = detail if re.fullmatch(r'[A-Za-z0-9_]{1,64}', detail) else 'unknown'
+                        detail = '组件没有提供异常类型' if detail == 'unknown' else detail
                         remember(DownloadError('capture', '目标接口读取失败：浏览器未能提取响应（' + detail + '）', True), 5)
                 elif kind == 'error':
                     raise DownloadError(event.get('code', 'browser_process'), '内置网页运行失败：' + event.get('detail', 'unknown'), True)
@@ -235,6 +251,13 @@ class BrowserResolver(QObject):
             if not page_seen and error_priority <= 1:
                 raise DownloadError('page_load', '页面加载超时：未形成推文页面，也未取得目标数据；请检查网络或在登录窗口查看加载状态', True)
             raise last_error or DownloadError('account_parse', '接口等待超时：页面已打开，但未取得目标推文数据；无法据此确认推文状态', True)
+        except DownloadError as exc:
+            elapsed = max(0, time.monotonic() - (deadline - 90) - getattr(stop, 'paused_seconds', 0))
+            evidence = (f'{navigation}；取得 HTML {htmls} 次；收到目标接口响应 {payloads} 次；'
+                        f'HTTP 状态：{", ".join(str(s) for s in sorted(statuses)) or "未收到"}；'
+                        f'检测到目标正文：{"是" if target_seen else "否"}；解析用时 {elapsed:.1f} 秒')
+            exc.with_context(evidence=evidence)
+            raise
         finally:
             process.close()
             with self.lock:

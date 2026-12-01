@@ -126,7 +126,9 @@ def parse_account_payload(payload, target):
         if 'tweetResult' in data:
             result = (data.get('tweetResult') or {}).get('result')
             if not result:
-                raise DownloadError('unavailable', '无法访问 · 原因未确认：X 未返回目标推文，不能据此判定已删除或没有权限')
+                value = (data.get('tweetResult') or {})
+                state = '缺失' if 'result' not in value else 'null' if value['result'] is None else '空对象'
+                raise DownloadError('unavailable', 'X 接口已返回，但 data.tweetResult.result 为' + state + '，没有目标推文或媒体数据')
             # 单条接口的不可见结果有时不包含推文 ID，绑定本次请求的目标。
             if not isinstance(result, dict):
                 raise DownloadError('payload_parse', '接口解析失败：目标推文数据结构不完整')
@@ -135,7 +137,7 @@ def parse_account_payload(payload, target):
                 raise DownloadError('payload_parse', '接口解析失败：返回的推文 ID 与下载目标不符')
             payload = {'rest_id': target.tweet_id, 'result': result}
         elif not data:
-            raise DownloadError('unavailable', '无法访问 · 原因未确认：X 未返回目标推文，不能据此判定已删除或没有权限')
+            raise DownloadError('unavailable', 'X 接口已返回，但 data 字段为空，没有目标推文或媒体数据')
     document = json.dumps(payload, ensure_ascii=False).replace('<', '\\u003c')
     return parse_page('<script type="application/json">' + document + '</script>', target, authenticated=True)
 
@@ -202,4 +204,8 @@ def resolve_authenticated(target, mode, proxy, cookies, stop=None):
             if exc.code == 'parse':
                 raise DownloadError('account_parse', 'X 页面需要动态加载，请在桌面应用中使用登录模式') from None
             raise
-        return _browser_resolver.resolve(target, mode, proxy, dict(cookies), stop)
+        try:
+            return _browser_resolver.resolve(target, mode, proxy, dict(cookies), stop)
+        except DownloadError as browser_error:
+            browser_error.with_context(evidence='普通页面解析：' + exc.code + '；' + str(exc))
+            raise

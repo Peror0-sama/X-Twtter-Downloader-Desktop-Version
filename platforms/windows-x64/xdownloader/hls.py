@@ -13,7 +13,7 @@ import time
 from urllib.parse import urljoin
 
 from .conversion import ffmpeg_path, _run
-from .core import DownloadError, http_error, make_session, validate_media_url
+from .core import DownloadError, make_session, validate_media_url, exception_error
 
 
 def get_bytes(url, mode, proxy, stop, limit, session=None):
@@ -27,7 +27,7 @@ def get_bytes(url, mode, proxy, stop, limit, session=None):
                     current = validate_media_url(urljoin(current, response.headers.get('Location', '')))
                     continue
                 if response.status_code != 200:
-                    raise http_error(response.status_code)
+                    raise DownloadError('media_http', f'回放媒体服务器请求失败（HTTP {response.status_code}）；此响应不能用于判断账号权限或推文是否删除', response.status_code >= 500 or response.status_code == 429)
                 chunks, size = [], 0
                 for chunk in response.iter_content(128 * 1024):
                     if stop.is_set():
@@ -38,7 +38,7 @@ def get_bytes(url, mode, proxy, stop, limit, session=None):
                     chunks.append(chunk)
                 expected = int(response.headers.get('Content-Length') or 0)
                 if expected and not response.headers.get('Content-Encoding') and size != expected:
-                    raise DownloadError('truncated', '回放分段不完整', True)
+                    raise DownloadError('truncated', f'回放分段不完整：应收 {expected} 字节，实收 {size} 字节', True)
                 return b''.join(chunks), current
         raise DownloadError('hls_redirect', '回放地址重定向次数过多')
 
@@ -82,7 +82,11 @@ def media_playlist(url, mode, proxy, stop):
 
 
 def download_hls(url, part: Path, mode, proxy, stop, progress, segment_progress=None):
-    segments, duration = media_playlist(url, mode, proxy, stop)
+    try:
+        segments, duration = media_playlist(url, mode, proxy, stop)
+    except Exception as exc:
+        error = exc if isinstance(exc, DownloadError) else exception_error(exc, '回放播放列表读取')
+        raise error.with_context('回放播放列表读取') from None
     completed = 0
     if segment_progress:
         segment_progress(0, len(segments), 'downloading')
@@ -112,7 +116,11 @@ def download_hls(url, part: Path, mode, proxy, stop, progress, segment_progress=
             while pending:
                 if stop.is_set():
                     raise DownloadError('interrupted', '下载已暂停，下次启动可恢复')
-                data, _ = pending.popleft().result()
+                try:
+                    data, _ = pending.popleft().result()
+                except Exception as exc:
+                    error = exc if isinstance(exc, DownloadError) else exception_error(exc, '回放分段下载')
+                    raise error.with_context('回放分段下载', f'失败分段：{completed + 1}/{len(segments)}；已完成 {completed} 段') from None
                 if stop.is_set():
                     raise DownloadError('interrupted', '任务已停止')
                 stream.write(data)
@@ -131,7 +139,9 @@ def download_hls(url, part: Path, mode, proxy, stop, progress, segment_progress=
                   '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', str(output)], stop, timeout=None)
         except DownloadError as exc:
             if exc.code == 'conversion_failed':
-                raise DownloadError('hls_mux', '回放合并失败，请检查磁盘空间后重试') from None
+                error = DownloadError('hls_mux', '回放合并失败：' + str(exc)).with_context('回放文件合并')
+                error.evidence.extend(exc.evidence)
+                raise error from None
             raise
         if stop.is_set():
             raise DownloadError('interrupted', '任务已停止')

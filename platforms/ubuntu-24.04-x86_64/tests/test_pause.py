@@ -219,7 +219,7 @@ class FailureReasonTests(unittest.TestCase):
         from xdownloader.account import parse_account_payload
         with self.assertRaises(DownloadError) as error:parse_account_payload({'data':{'tweetResult':{'result':None}}},TARGET)
         self.assertEqual(error.exception.code,'unavailable')
-        self.assertIn('原因未确认',str(error.exception))
+        self.assertIn('data.tweetResult.result 为null',str(error.exception))
 
     def test_message_word_does_not_match_age_restriction(self):
         from xdownloader.core import unavailable_error

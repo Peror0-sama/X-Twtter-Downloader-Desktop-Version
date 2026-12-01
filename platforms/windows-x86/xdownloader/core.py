@@ -23,6 +23,95 @@ class DownloadError(Exception):
         super().__init__(message)
         self.code, self.retryable = code, retryable
         self.warning = warning
+        self.stage = ''
+        self.evidence = []
+
+    def with_context(self, stage='', evidence=''):
+        if stage and not self.stage:
+            self.stage = stage
+        if evidence and evidence not in self.evidence:
+            self.evidence.append(evidence)
+        return self
+
+
+def failure_details(code, message, stage='', evidence=()):
+    """供任务、文件、报告和历史详情共用；只记录观察结果，不猜测推文状态。"""
+    message = str(message or '').strip()
+    if message.startswith('失败阶段：') and '\n错误代码：' in message:
+        return message
+    if code == 'interrupted':
+        return message
+    stage = stage or {
+        'page_load': '网页加载', 'capture': '目标接口读取', 'payload_parse': '目标接口解析',
+        'api_http': '目标接口请求', 'account_parse': '动态页面解析', 'unavailable': '目标推文状态检查',
+        'browser_start': '网页组件启动', 'browser_init': '网页组件初始化',
+        'browser_missing': '网页组件检查', 'browser_process': '网页组件运行',
+        'no_media': '媒体识别', 'external_card': '媒体识别', 'partial': '媒体下载结果汇总',
+        'media_http': '媒体服务器请求', 'corrupt': '下载文件校验', 'truncated': '下载文件校验',
+        'conflict': '目标文件检查', 'disk_full': '文件保存', 'file_permission': '文件保存',
+        'file_busy': '文件保存', 'filesystem': '文件保存',
+    }.get(code, '推文解析与下载')
+    if not message or message in {'原因未知', '原因未确认', '下载失败', '失败'}:
+        message = '这条历史记录未保存接口响应或异常详情；请手动重试以采集本次失败记录。'
+    message = message.replace('无法访问 · 原因未确认：', '接口未提供推文：')
+    action = {
+        'login_required': '在应用中登录 X 后重试。', 'login_expired': '在登录窗口重新登录或完成验证后重试。',
+        'private': '在登录窗口确认当前账号能查看原帖；需要作者授权时先取得授权。',
+        'sensitive': '在应用登录窗口用当前账号打开原帖，完成 X 要求的显示确认或账号验证后重试。',
+        'external_card': '外链地址见警告信息；本任务不下载外站内容。',
+        'no_media': '确认链接指向含原生图片、视频或动图的原帖。',
+        'deleted': '原帖已被 X 明确标记删除，当前没有可下载媒体。',
+        'not_found': '核对原帖链接，并用同一账号打开原帖确认页面状态。',
+        'rules': 'X 当前未提供此推文的媒体，请查看原帖的规则限制提示。',
+        'rate_limit': '等待 X 解除请求限制后手动重试。',
+        'proxy': '检查应用的代理地址及代理程序是否运行。',
+        'timeout': '检查到 X 或媒体服务器的连接，必要时切换应用代理后手动重试。',
+        'network': '检查网络及代理连接后手动重试。',
+        'dns': '检查 DNS 或代理能否解析 X 及媒体服务器域名后重试。',
+        'tls': '检查系统时间、网络证书及代理的 HTTPS 连接。',
+        'disk_full': '释放下载目录所在磁盘的空间后重试。',
+        'file_permission': '选择有写入权限的下载目录后重试。',
+        'file_busy': '关闭占用目标文件的程序后重试。',
+        'filesystem': '检查下载目录是否存在、可写，以及路径长度是否超限。',
+        'truncated': '服务器响应没有传完；检查网络后手动重试。',
+        'corrupt': '下载文件未通过格式校验；手动重试重新获取媒体。',
+        'conflict': '目标文件已存在；选择其他下载目录后重试，避免覆盖现有文件。',
+        'conversion_failed': '根据 FFmpeg 错误记录检查源文件、输出目录或磁盘空间。',
+        'hls_mux': '根据 FFmpeg 错误记录检查回放分段、输出目录或磁盘空间。',
+        'internal': '保留错误代码、程序位置和链接，便于定位程序缺陷。',
+    }.get(code, '在应用登录窗口核对原帖和网络；重试仍失败时保留这段详情用于排查。')
+    return '\n'.join([f'失败阶段：{stage}', f'错误代码：{code or "legacy_record"}',
+                      '具体原因：' + message, *('诊断记录：' + x for x in evidence if x), '处理方法：' + action])
+
+
+def exception_error(exc, stage):
+    if isinstance(exc, requests.RequestException):
+        return network_error(exc, stage).with_context(stage)
+    if isinstance(exc, OSError):
+        number, windows = exc.errno, getattr(exc, 'winerror', None)
+        if number == 28 or windows == 112:
+            code, message = 'disk_full', '下载目录所在磁盘空间不足'
+        elif windows in (32, 33):
+            code, message = 'file_busy', '目标文件被其他程序占用，不能写入或替换'
+        elif number in (1, 13) or windows == 5:
+            code, message = 'file_permission', '系统拒绝访问目标目录或文件'
+        elif number == 2 or windows in (2, 3):
+            code, message = 'filesystem', '目标文件或目录不存在，可能已被移动或删除'
+        elif number == 36 or windows == 206:
+            code, message = 'filesystem', '目标路径或文件名超过系统长度限制'
+        elif number == 30:
+            code, message = 'filesystem', '目标文件系统为只读，不能保存文件'
+        else:
+            code, message = 'filesystem', '系统文件操作失败'
+        return DownloadError(code, message).with_context(stage, f'{type(exc).__name__}；errno={number}；winerror={windows}')
+    frames = []
+    tb = exc.__traceback__
+    while tb:
+        file = Path(tb.tb_frame.f_code.co_filename)
+        if file.parent.name == 'xdownloader':
+            frames.append(f'{file.name}:{tb.tb_lineno}（{tb.tb_frame.f_code.co_name}）')
+        tb = tb.tb_next
+    return DownloadError('internal', '程序处理异常（' + type(exc).__name__ + '）').with_context(stage, '程序位置：' + (frames[-1] if frames else '调用方未提供应用内堆栈'))
 
 
 @dataclass(frozen=True)
@@ -169,26 +258,36 @@ def http_error(status: int) -> DownloadError:
 
 def network_error(exc: Exception, stage: str = "") -> DownloadError:
     prefix = f"{stage}：" if stage else ""
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return DownloadError("proxy", prefix + "代理连接失败，请检查代理地址及代理程序是否运行", True)
-    if isinstance(exc, requests.exceptions.SSLError):
-        return DownloadError("tls", prefix + "HTTPS 证书校验失败，请检查系统时间及网络证书")
-    if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return DownloadError("timeout", prefix + "连接服务器超时，请检查网络及代理", True)
-    # requests 在流式读取时可能将 urllib3 的 ReadTimeoutError 包成 ConnectionError。
-    pending, seen = [exc], set()
+    pending, seen, types = [exc], set(), []
     while pending:
         item = pending.pop()
         if id(item) in seen:
             continue
         seen.add(id(item))
-        if isinstance(item, requests.exceptions.ReadTimeout) or type(item).__name__ == 'ReadTimeoutError':
-            return DownloadError("timeout", prefix + "读取服务器数据超时，请检查网络及代理", True)
+        types.append(type(item).__name__)
         pending.extend(v for v in getattr(item, 'args', ()) if isinstance(v, BaseException))
-        pending.extend(v for v in (item.__cause__, item.__context__) if isinstance(v, BaseException))
+        pending.extend(v for v in (item.__cause__, item.__context__, getattr(item, 'reason', None)) if isinstance(v, BaseException))
+
+    def failure(code, message, retryable=True):
+        return DownloadError(code, prefix + message, retryable).with_context(stage, '网络异常类型：' + ' → '.join(dict.fromkeys(types)))
+
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return failure('proxy', '代理连接失败，请检查代理地址及代理程序是否运行')
+    if isinstance(exc, requests.exceptions.SSLError):
+        return failure('tls', 'HTTPS 安全连接失败，请检查系统时间、证书及代理连接', False)
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return failure('timeout', '连接服务器超时，请检查网络及代理')
+    if {'ReadTimeout', 'ReadTimeoutError'} & set(types):
+        return failure('timeout', '读取服务器数据超时，请检查网络及代理')
+    if {'gaierror', 'NameResolutionError'} & set(types):
+        return failure('dns', '域名解析失败，未能取得服务器地址；请检查 DNS 和代理')
+    if 'ConnectionRefusedError' in types:
+        return failure('network', '目标连接被拒绝，请检查代理服务和目标服务器连接')
+    if {'ConnectionResetError', 'ProtocolError', 'ChunkedEncodingError'} & set(types):
+        return failure('network', '传输连接被中断，未能接收完整响应')
     if isinstance(exc, requests.exceptions.Timeout):
-        return DownloadError("timeout", prefix + "网络请求超时，请检查到 X 和媒体服务器的连接", True)
-    return DownloadError("network", prefix + "网络连接中断或无法连接服务器，请检查网络及代理", True)
+        return failure('timeout', '网络请求超时，请检查到 X 和媒体服务器的连接')
+    return failure('network', '请求未完成，网络库返回连接异常；具体异常类型见诊断记录')
 
 
 def _walk(value):
@@ -281,11 +380,12 @@ def page_status_error(text):
 def unavailable_error(reason):
     if isinstance(reason, (dict, list)):
         reason = json.dumps(reason, ensure_ascii=False)
-    reason = str(reason or '').lower()
+    original_reason = str(reason or '')
+    reason = original_reason.lower()
     if any(word in reason for word in ('violated the x rules', 'violated the twitter rules', '违反了 x 规则', '違反了 x 規則')):
         return DownloadError('rules', 'X 规则限制：接口明确标记此推文违反规则，当前未提供媒体')
     if any(word in reason for word in ('nsfw', 'sensitive', 'age_restricted', 'agerestricted', 'age-restricted', '敏感内容', '年龄限制')):
-        return DownloadError('sensitive', '敏感内容或年龄限制：当前访问方式无权查看，请登录有权限的 X 账号后重试')
+        return DownloadError('sensitive', 'X 返回敏感内容或年龄提示，此响应未提供目标媒体；请在应用登录窗口核对原帖的访问状态')
     if 'suspend' in reason or '账号已被冻结' in reason:
         return DownloadError('suspended', '作者账号已被停用或封禁，当前无法访问该推文')
     if any(word in reason for word in ('protect', 'private', 'authoronly', 'onlyme', 'circle', 'subscriber', 'not authorized', '没有权限', '无权查看', '受保护', '仅自己可见')):
@@ -297,7 +397,17 @@ def unavailable_error(reason):
         return DownloadError('not_found', '无法找到推文：X 未提供此内容；无法进一步确认是删除、地址错误还是不可见')
     if any(word in reason for word in ('withheld', 'country', '地区限制', '法律')):
         return DownloadError('withheld', '地区或法律限制：X 在当前访问地区不提供此内容')
-    return DownloadError('unavailable', '无法访问 · 原因未确认：X 未提供此推文，未明确说明是删除、权限还是其他限制')
+    # 原因码不是推文正文；只展示短枚举，避免把任意响应内容或凭据写入详情。
+    values = [original_reason]
+    try:
+        obj = json.loads(original_reason)
+        if isinstance(obj, dict):
+            values = [obj.get(k) for k in ('reason', 'unavailable_reason', '__typename')]
+    except (ValueError, TypeError):
+        pass
+    codes = [v for v in values if isinstance(v, str) and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]{0,63}', v)]
+    detail = '；X 返回原因码：' + ', '.join(codes) if codes else '；响应未附带可识别的限制原因码'
+    return DownloadError('unavailable', 'X 返回不可用结果，本次响应不含目标媒体' + detail)
 
 
 def author_identity(obj, documents):
@@ -427,14 +537,14 @@ def parse_page(html: str, target: TweetURL, authenticated=False) -> Tweet:
             raise external_card_error(candidates)
         raise DownloadError("no_media", "该推文没有可下载的图片、视频或 GIF")
     if sensitive_gate:
-        raise DownloadError('sensitive', 'X 未向当前账号返回媒体，内容或年龄权限仍受限制')
+        raise DownloadError('sensitive', '页面显示内容提示，但未返回可解析的目标媒体；不能仅凭提示判断当前账号无权访问')
     lower = visible.lower()
     if any(x in lower for x in ('this post was deleted', 'this tweet was deleted', '此帖子已删除', '此推文已删除')):
         raise DownloadError('deleted', '已删除：X 页面明确标记此推文已被删除，无法下载')
     if any(x in lower for x in ("this post doesn’t exist", "this post doesn't exist", "此帖子不存在")):
         raise DownloadError('not_found', '无法找到推文：页面提示不存在，但未明确说明删除或不可见的具体原因')
     if any(x in lower for x in ("age-restricted", "sensitive content", "敏感内容")):
-        raise DownloadError("sensitive", "敏感内容受限，当前访问方式无法取得媒体")
+        raise DownloadError("sensitive", "页面显示敏感内容或年龄提示，但当前响应未包含可解析的目标媒体")
     if any(x in lower for x in ("protected account", "these posts are protected", "只有获准", "帖子受保护")):
         raise DownloadError("private", "受保护的账号，当前访问方式无法访问")
     if any(x in lower for x in ("sign in to view", "log in to view", "登录以查看")):
